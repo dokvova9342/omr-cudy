@@ -15,6 +15,10 @@ on:
         type: choice
         options: [full, mini]
         default: full
+      feed_ref:
+        description: "Версия пакетов OMR (менять не нужно)"
+        type: string
+        default: efe2a59dc2091576be2fd4fda2730950bd7c159e
 
 permissions:
   contents: read
@@ -23,13 +27,16 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
     env:
       OMR_TAG: v0.65
       VARIANT: ${{ inputs.variant }}
-      PACKAGES: ${{ inputs.packages }}
       OMR_KERNEL: '6.18'
       OMR_RELEASE: v0.65
       OMR_PACKAGES: ${{ inputs.packages }}
+      OMR_FEED_SRC: ${{ inputs.feed_ref }}
       OMR_HOST: localhost
     steps:
       - name: Free disk space
@@ -43,6 +50,7 @@ jobs:
           sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses5-dev libssl-dev python3-setuptools python3-pyelftools libelf-dev \
             rsync swig unzip zlib1g-dev file wget zstd python3-docutils autoconf automake libtool bc patch
+          command -v rst2man
 
       - name: Fetch OpenMPTCProuter and add the target
         run: |
@@ -81,23 +89,29 @@ jobs:
           EOF
           sed "s/DEVICE_cudy_wbr3000uax-v1=y/DEVICE_${DEVICE}=y/" cudy-template.config > "config-$DEVICE"
 
-      - name: Prepare source tree
+      - name: Build
         working-directory: openmptcprouter
         run: |
-          ONLY_GET_REPO=yes ./build.sh
-          ONLY_PREPARE=yes ./build.sh
+          timeout 330m ./build.sh -k -j"$(( $(nproc) + 1 ))" 2>&1 | tee /tmp/build.log
 
-      - name: Build everything
+      - name: Show why it failed
+        if: failure()
+        working-directory: openmptcprouter
         run: |
-          cd "openmptcprouter/$DEVICE/6.18/source"
-          make defconfig
-          if ! timeout 330m make -j"$(( $(nproc) + 1 ))" IGNORE_ERRORS=m; then
-            echo "=== BUILD FAILED, rerun of failed packages with full log ==="
-            make -j1 V=s IGNORE_ERRORS=m > /tmp/fail.log 2>&1 || true
-            grep -n -E "ERROR:|Error [0-9]|error:|fatal error|No such file" /tmp/fail.log | head -40 || true
-            echo "=== LAST 120 LINES ==="
-            tail -n 120 /tmp/fail.log
-            exit 1
+          set +e
+          cd "$DEVICE/6.18/source" || exit 0
+          grep -h -o -E 'ERROR: [a-z]+/[^ ]+ failed to build' /tmp/build.log \
+            | sed -E 's/^ERROR: //; s/ failed to build$//' | sort -u | head -5 > /tmp/failed.txt
+          echo "Failed: $(tr '\n' ' ' < /tmp/failed.txt)"
+          : > /tmp/diag.log
+          while read -r pkg; do
+            [ -n "$pkg" ] || continue
+            echo "=== $pkg (verbose rerun, last 150 lines) ===" | tee -a /tmp/diag.log
+            timeout 15m make "$pkg/compile" V=s -j1 2>&1 | tail -n 150 | tee -a /tmp/diag.log
+          done < /tmp/failed.txt
+          if [ ! -s /tmp/failed.txt ]; then
+            echo "=== no failed package line found, last 120 lines of the build log ===" | tee -a /tmp/diag.log
+            tail -n 120 /tmp/build.log | tee -a /tmp/diag.log
           fi
 
       - name: Upload failure log
@@ -105,7 +119,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: failure-log
-          path: /tmp/fail.log
+          path: |
+            /tmp/diag.log
+            /tmp/build.log
           if-no-files-found: ignore
 
       - name: Collect images
