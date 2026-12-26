@@ -90,6 +90,7 @@ jobs:
       - name: Build everything
         run: |
           cd "openmptcprouter/$DEVICE/6.18/source"
+          make defconfig
           if ! timeout 330m make -j"$(( $(nproc) + 1 ))" IGNORE_ERRORS=m; then
             echo "=== BUILD FAILED, rerun of failed packages with full log ==="
             make -j1 V=s IGNORE_ERRORS=m > /tmp/fail.log 2>&1 || true
