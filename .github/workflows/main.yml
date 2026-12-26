@@ -1,0 +1,333 @@
+name: Build OMR for Cudy WBR3000UAX v1
+run-name: OMR v0.65 · Cudy v1 · ${{ inputs.variant }} · ${{ inputs.packages }}
+
+"on":
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Текущая разметка. ubootmod только при уже установленном OpenWrt U-Boot"
+        required: true
+        type: choice
+        options: [stock, ubootmod]
+        default: stock
+      packages:
+        description: "Набор OMR. Для stock рекомендуется mini, full может не поместиться"
+        required: true
+        type: choice
+        options: [mini, full]
+        default: mini
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      VARIANT: ${{ inputs.variant }}
+      OMR_PACKAGES: ${{ inputs.packages }}
+      OMR_KERNEL: '6.18'
+      OMR_RELEASE: v0.65
+      OMR_COMMIT: 4352253893dcb0de1519ceac286c8259ea28d722
+      OMR_FEED_SRC: 6090047d1f2e25c82fb40a6de381d3f3717cf3f8
+      OMR_HOST: localhost
+      # Сборка не публикует свой репозиторий пакетов.
+      OMR_REPO: file:///mnt/omr
+      GIT_TERMINAL_PROMPT: '0'
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Select target and reserve time for diagnostics
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          case "$VARIANT" in
+            stock) device=cudy_wbr3000uax-v1 ;;
+            ubootmod) device=cudy_wbr3000uax-v1-ubootmod ;;
+            *) exit 2 ;;
+          esac
+          case "$OMR_PACKAGES" in mini|full) ;; *) exit 2 ;; esac
+          {
+            echo "OMR_TARGET=$device"
+            echo "SRC=$GITHUB_WORKSPACE/omr/$device/$OMR_KERNEL/source"
+            echo "DEADLINE=$(( $(date +%s) + 345*60 ))"
+          } >> "$GITHUB_ENV"
+          if [[ "$VARIANT/$OMR_PACKAGES" == stock/full ]]; then
+            echo "::warning::The stock UBI partition is only 64 MiB. A full image may not fit."
+          fi
+
+      - name: Install build dependencies on the hosted runner
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          exec > >(tee logs/host.log) 2>&1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential clang llvm lld libelf-dev libssl-dev libncurses-dev \
+            gcc-multilib g++-multilib flex bison gawk gettext git curl wget file \
+            rsync swig tar unzip zip zlib1g-dev zstd bzip2 xz-utils patch diffutils \
+            python3 python3-dev python3-setuptools python3-pyelftools python3-docutils \
+            autoconf automake autopoint libtool libtool-bin bc ccache cmake ninja-build \
+            pkg-config libglib2.0-dev liblzma-dev libzstd-dev libffi-dev libclang-dev \
+            perl jq device-tree-compiler dwarves subversion texinfo xmlto asciidoc \
+            busybox p7zip-full uglifyjs qemu-utils libxml2-utils
+          df -h .
+          for tool in clang llc llvm-strip llvm-dis opt pahole; do command -v "$tool"; done
+          /usr/bin/clang -target bpf -x c -c /dev/null -o /dev/null
+
+      - name: Fetch release sources and select the Cudy profile
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          exec > >(tee logs/fetch.log) 2>&1
+          git clone --depth 1 --branch "$OMR_RELEASE" https://github.com/Ysurac/openmptcprouter.git omr
+          cd omr
+          test "$(git rev-parse HEAD)" = "$OMR_COMMIT"
+          # Добавляем обе платы в ветку Cortex-A53, не меняя остальные профили.
+          sed -i '/^elif .*"gl-mt6000"/s/^elif /elif [ "$OMR_TARGET" = "cudy_wbr3000uax-v1" ] || [ "$OMR_TARGET" = "cudy_wbr3000uax-v1-ubootmod" ] || /' build.sh
+          grep -Fq "\"$OMR_TARGET\"" build.sh
+          cat > "config-$OMR_TARGET" <<EOF
+          CONFIG_TARGET_mediatek=y
+          CONFIG_TARGET_mediatek_filogic=y
+          CONFIG_TARGET_mediatek_filogic_DEVICE_${OMR_TARGET}=y
+          CONFIG_KERNEL_ARM64_MODULE_PLTS=y
+          CONFIG_KERNEL_TCP_CONG_BBR2=y
+          EOF
+          # Используем ревизии OpenWrt и feeds, заданные в build.sh v0.65.
+          ONLY_GET_REPO=yes sh ./build.sh
+          test "$(git -C feeds/openmptcprouter rev-parse HEAD)" = "$OMR_FEED_SRC"
+          test -s "feeds/openmptcprouter/openmptcprouter-$OMR_PACKAGES/Makefile"
+          {
+            for path in . "$SRC" feeds/openmptcprouter feeds/"$OMR_KERNEL"/{packages,luci,routing}; do
+              printf '%s %s\n' "$(git -C "$path" rev-parse HEAD)" "${path#"$GITHUB_WORKSPACE"/}"
+            done
+          } | tee ../logs/revisions.txt
+
+      - name: Prepare OMR and check the expanded OpenWrt configuration
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          logs="$GITHUB_WORKSPACE/logs"
+          exec > >(tee "$logs/prepare.log") 2>&1
+          cd omr
+          # Сборка только прошивки. Не заказываем все внешние модули ядра.
+          sed -i -e 's/^CONFIG_ALL_KMODS=y$/# CONFIG_ALL_KMODS is not set/' \
+                 -e '/^CONFIG_PACKAGE_.*=m$/d' config
+          ONLY_PREPARE=yes sh ./build.sh
+          cd "$SRC"
+          grep -Fx "TARGET_DEVICES += $OMR_TARGET" target/linux/mediatek/image/filogic.mk
+          grep -F 'aarch64_cortex-a53/' package/system/apk/files/customfeeds.list
+          # Оставляем customfeeds.list OMR. Не направляем apk на localhost роутера.
+          mkdir -p files/etc/apk/repositories.d
+          echo '# No distribution feed for this local build.' > files/etc/apk/repositories.d/distfeeds.list
+
+          ./scripts/feeds install luci-proto-mbim luci-proto-qmi luci-proto-ncm mbim-utils usbutils
+          # build.sh записывает в строковую опцию VERSION_CODE значение без кавычек.
+          # Оставляем штатный код ревизии OpenWrt.
+          sed -i '/^CONFIG_VERSION_CODE=6\.18$/d' .config
+          cat > "$logs/required.txt" <<EOF
+          openmptcprouter-$OMR_PACKAGES
+          openmptcprouter
+          luci-app-openmptcprouter
+          omr-tracker
+          mptcp
+          kmod-mt7915e
+          kmod-mt7981-firmware
+          mt7981-wo-firmware
+          kmod-usb3
+          kmod-usb-wdm
+          kmod-usb-net-cdc-mbim
+          kmod-usb-net-qmi-wwan
+          kmod-usb-net-cdc-ncm
+          kmod-usb-net-cdc-ether
+          kmod-usb-serial-option
+          kmod-usb-serial-wwan
+          umbim
+          uqmi
+          mbim-utils
+          usb-modeswitch
+          luci-proto-mbim
+          luci-proto-qmi
+          luci-proto-ncm
+          usbutils
+          EOF
+          {
+            echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+            echo '# CONFIG_TARGET_ROOTFS_EROFS is not set'
+            echo 'CONFIG_JSON_OVERVIEW_IMAGE_INFO=y'
+            echo 'CONFIG_BPF_TOOLCHAIN_HOST_PATH="/usr"'
+            sed 's/^/CONFIG_PACKAGE_/;s/$/=y/' "$logs/required.txt"
+          } >> .config
+          # Убираем дубли из config и build.sh, сохраняя последнее значение.
+          awk '/^(# )?CONFIG_/ { k=$0; sub(/^# /,"",k); sub(/[ =].*/,"",k); last[k]=NR; keys[NR]=k }
+               { lines[NR]=$0 }
+               END { for(i=1;i<=NR;i++) if(!(i in keys)||last[keys[i]]==i) print lines[i] }' \
+               .config > "$logs/requested.config"
+          cp "$logs/requested.config" .config
+          make defconfig
+          cp .config "$logs/openwrt.config"
+          {
+            echo "CONFIG_TARGET_mediatek_filogic_DEVICE_${OMR_TARGET}=y"
+            echo 'CONFIG_TARGET_ARCH_PACKAGES="aarch64_cortex-a53"'
+            echo 'CONFIG_KERNEL_MPTCP=y'
+            echo 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+            echo 'CONFIG_JSON_OVERVIEW_IMAGE_INFO=y'
+            echo 'CONFIG_BPF_TOOLCHAIN_HOST=y'
+            sed 's/^/CONFIG_PACKAGE_/;s/$/=y/' "$logs/required.txt"
+          } > "$logs/checks.txt"
+          missing=$(comm -23 <(sort -u "$logs/checks.txt") <(sort -u .config))
+          if [[ -n "$missing" ]]; then
+            echo "::error::Required settings missing after make defconfig"
+            echo "$missing"
+            exit 1
+          fi
+          make prereq
+          df -h .
+
+      - name: Build firmware with a bounded diagnostic retry
+        run: |
+          set -euo pipefail
+          logs="$GITHUB_WORKSPACE/logs"
+          cd "$SRC"
+          remaining=$(( DEADLINE - $(date +%s) ))
+          (( remaining > 0 )) || exit 124
+          jobs=$(nproc)
+          echo "Using $jobs jobs, up to $remaining seconds"
+          if timeout -k 30s "${remaining}s" make -j"$jobs" world 2>&1 | tee "$logs/build.log"; then
+            exit 0
+          else
+            rc=$?
+          fi
+          remaining=$(( DEADLINE - $(date +%s) ))
+          if (( remaining < 60 || rc == 124 || rc == 137 )); then
+            echo "::error::Build stopped with status $rc. See build.log."
+            exit "$rc"
+          fi
+          if (( remaining > 1200 )); then remaining=1200; fi
+          echo "::warning::Parallel build failed ($rc). Retrying with one job for up to $remaining seconds."
+          if timeout -k 30s "${remaining}s" make -j1 V=s world > "$logs/retry.log" 2>&1; then
+            echo "Serial retry succeeded."
+          else
+            rc=$?
+            tail -n 150 "$logs/retry.log"
+            exit "$rc"
+          fi
+
+      - name: Verify firmware, metadata, kernel and installed packages
+        run: |
+          set -euo pipefail
+          logs="$GITHUB_WORKSPACE/logs"
+          out="$GITHUB_WORKSPACE/out"
+          exec > >(tee "$logs/verify.log") 2>&1
+          cd "$SRC"
+          shopt -s nullglob
+          configs=(build_dir/target-*/linux-mediatek_filogic/linux-6.18.59/.config)
+          [[ ${#configs[@]} == 1 ]] || { echo "::error::Expected one Linux 6.18.59 config"; exit 1; }
+          grep -Fx CONFIG_MPTCP=y "${configs[0]}"
+          cp "${configs[0]}" "$logs/kernel.config"
+          cd bin/targets/mediatek/filogic
+          cp profiles.json "$logs/"
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess, tarfile
+          from pathlib import Path
+
+          def check(ok, reason):
+              if not ok:
+                  raise SystemExit("::error::" + reason)
+
+          variant = os.environ["VARIANT"]
+          device = os.environ["OMR_TARGET"]
+          board = device.replace("_", ",", 1)
+          logs = Path(os.environ["GITHUB_WORKSPACE"]) / "logs"
+          stock = variant == "stock"
+          suffix = "-squashfs-sysupgrade." + ("bin" if stock else "itb")
+          data = json.loads(Path("profiles.json").read_text())
+          check(data["target"] == "mediatek/filogic", "Unexpected target")
+          check(data["arch_packages"] == "aarch64_cortex-a53", "Unexpected CPU architecture")
+          check(data["linux_kernel"]["version"] == "6.18.59", "Unexpected kernel")
+          check(data["version_number"] == "v0.65-6.18", "Unexpected OMR release")
+          profile = data["profiles"][device]
+          choices = [im for im in profile["images"] if im["type"] == "sysupgrade"
+                     and im.get("filesystem") == "squashfs" and im["name"].endswith(suffix)]
+          check(len(choices) == 1, "Expected one SquashFS sysupgrade image for " + device)
+          entry = choices[0]
+          img = Path(entry["name"])
+          check(img.name == entry["name"] and img.name.endswith("-" + device + suffix),
+                "Incorrect image name or layout")
+          size = img.stat().st_size
+          print(f"{img.name}  {size / 2**20:.2f} MiB")
+          check(size == entry["size"] and size > 0, "Incorrect file length")
+          with img.open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          check(digest == entry["sha256"], "SHA-256 differs from profiles.json")
+          meta = logs / "metadata.json"
+          fwtool = Path(os.environ["SRC"]) / "staging_dir/host/bin/fwtool"
+          subprocess.run([fwtool, "-i", meta, img], check=True)
+          m = json.loads(meta.read_text())
+          check(board in m.get("new_supported_devices", m.get("supported_devices", [])),
+                "Wrong board in sysupgrade metadata")
+          check(m["version"]["target"] == data["target"] and m["version"]["board"] == device,
+                "Embedded target does not match the requested profile")
+          if stock:
+              with tarfile.open(img, "r:") as tar:
+                  for part in ("kernel", "root"):
+                      member = tar.getmember("sysupgrade-" + device + "/" + part)
+                      check(member.isfile() and member.size > 0, "Missing " + part)
+                  with tar.extractfile("sysupgrade-" + device + "/root") as root:
+                      check(root.read(4) == b"hsqs", "Invalid SquashFS")
+          else:
+              with img.open("rb") as f:
+                  check(f.read(4) == bytes.fromhex("d00dfeed"), "Invalid FIT header")
+          # Расчёт по DTS и размеру блока NAND. Это верхняя оценка без плохих блоков.
+          ubi = 0x4000000 if stock else 0x7a40000
+          capacity = (ubi // 131072) * (131072 - 2 * 2048)
+          check(size < capacity, "Image exceeds even the theoretical UBI capacity. Try mini.")
+          if capacity - size < 8 * 1024**2:
+              print("::warning::Less than 8 MiB nominal headroom. Check UBI volumes before flashing.")
+
+          manifests = list(Path(".").glob("*.manifest"))
+          check(len(manifests) == 1, "Expected one package manifest")
+          manifest = manifests[0]
+          shutil.copy2(manifest, logs)
+          installed = {line.split()[0] for line in manifest.read_text().splitlines() if line.strip()}
+          required = set((logs / "required.txt").read_text().splitlines())
+          # Пустой метапакет OMR выбирает зависимости и может отсутствовать в APK.
+          required.discard("openmptcprouter-" + os.environ["OMR_PACKAGES"])
+          missing = sorted(required - installed)
+          check(not missing, "Missing from manifest: " + ", ".join(missing))
+          Path("verified-image.txt").write_text(img.name + "\n")
+          PY
+          mkdir -p "$out"
+          image=$(<verified-image.txt)
+          cp -- "$image" ./*.manifest profiles.json "$logs"/{metadata.json,revisions.txt,openwrt.config,kernel.config} "$out/"
+          cd "$out"
+          sha256sum -- "$image" > sha256sums
+          sha256sum --check sha256sums
+          {
+            echo "### $OMR_TARGET · $OMR_PACKAGES · Linux 6.18.59"
+            echo "Current layout must match **$VARIANT**. Verify on the router with \`sysupgrade -T\`."
+            echo '~~~'
+            cat sha256sums
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified sysupgrade only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omr-v0.65-cudy-wbr3000uax-v1-${{ inputs.variant }}-${{ inputs.packages }}
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-${{ inputs.variant }}-${{ inputs.packages }}-${{ github.run_attempt }}
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 7
