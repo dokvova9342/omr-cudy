@@ -87,25 +87,40 @@ jobs:
           ONLY_GET_REPO=yes ./build.sh
           ONLY_PREPARE=yes ./build.sh
 
-      - name: Toolchain and openvpn first (with full log)
-        id: openvpn
-        continue-on-error: true
-        run: |
-          cd "openmptcprouter/$DEVICE/6.18/source"
-          make defconfig
-          make -j"$(( $(nproc) + 1 ))" tools/install toolchain/install
-          make package/feeds/openmptcprouter/openvpn/compile V=s -j1 > /tmp/openvpn-build.log 2>&1 && r=0 || r=$?
-          if [ "$r" -ne 0 ]; then echo "=== OPENVPN FAILED, last 80 lines ==="; tail -n 80 /tmp/openvpn-build.log; fi
-          exit "$r"
-
-      - name: Upload openvpn log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openvpn-build-log
-          path: /tmp/openvpn-build.log
-          if-no-files-found: ignore
-
       - name: Build everything
         run: |
           cd "openmptcprouter/$DEVICE/6.18/source"
+          if ! timeout 330m make -j"$(( $(nproc) + 1 ))" IGNORE_ERRORS=m; then
+            echo "=== BUILD FAILED, rerun of failed packages with full log ==="
+            make -j1 V=s IGNORE_ERRORS=m > /tmp/fail.log 2>&1 || true
+            grep -n -E "ERROR:|Error [0-9]|error:|fatal error|No such file" /tmp/fail.log | head -40 || true
+            echo "=== LAST 120 LINES ==="
+            tail -n 120 /tmp/fail.log
+            exit 1
+          fi
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-log
+          path: /tmp/fail.log
+          if-no-files-found: ignore
+
+      - name: Collect images
+        if: success()
+        run: |
+          mkdir -p out
+          find "openmptcprouter/$DEVICE/6.18/source/bin/targets/mediatek/filogic" -maxdepth 1 -type f \
+            \( -name '*sysupgrade*' -o -name '*.manifest' -o -name 'sha256sums' -o -name 'profiles.json' \) \
+            -exec cp -v {} out/ \;
+          ls -lh out
+          test -n "$(ls out/*sysupgrade* 2>/dev/null)"
+
+      - name: Upload images
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: omr-${{ env.DEVICE }}-${{ inputs.packages }}
+          path: out/*
+          if-no-files-found: error
