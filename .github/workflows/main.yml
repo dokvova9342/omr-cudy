@@ -1,5 +1,5 @@
-name: Build OMR for Cudy WBR3000UAX v1
-run-name: OMR v0.65 · Cudy v1 · ${{ inputs.variant }} · ${{ inputs.packages }}
+name: Cudy WBR3000UAX v1 - OMR LAN1 v2
+run-name: OMR v0.65 · Cudy LAN1 v2 · ${{ inputs.variant }} · ${{ inputs.packages }}
 
 "on":
   workflow_dispatch:
@@ -11,7 +11,7 @@ run-name: OMR v0.65 · Cudy v1 · ${{ inputs.variant }} · ${{ inputs.packages }
         options: [stock, ubootmod]
         default: ubootmod
       packages:
-        description: "Набор OMR. Для stock рекомендуется mini, full может не поместиться"
+        description: "Для Cudy WBR3000UAX v1 рекомендован mini. Full может не поместиться"
         required: true
         type: choice
         options: [mini, full]
@@ -34,7 +34,7 @@ jobs:
       OMR_KERNEL: '6.18'
       OMR_RELEASE: v0.65
       OMR_COMMIT: 4352253893dcb0de1519ceac286c8259ea28d722
-      OMR_FEED_SRC: 6090047d1f2e25c82fb40a6de381d3f3717cf3f8
+      OMR_FEED_SRC: efe2a59dc2091576be2fd4fda2730950bd7c159e
       OMR_HOST: localhost
       OMR_REPO: file:///mnt/omr
       GIT_TERMINAL_PROMPT: '0'
@@ -71,6 +71,7 @@ jobs:
             echo "DEADLINE=$(( $(date +%s) + 345*60 ))"
           } >> "$GITHUB_ENV"
 
+          echo "Building $device / $OMR_PACKAGES. Local tests covered ubootmod + mini only."
           if [[ "$VARIANT/$OMR_PACKAGES" == stock/full ]]; then
             echo "::warning::The stock UBI partition is only 64 MiB. A full image may not fit."
           fi
@@ -97,7 +98,7 @@ jobs:
             autoconf automake autopoint libtool libtool-bin bc ccache cmake ninja-build \
             pkg-config libglib2.0-dev liblzma-dev libzstd-dev libffi-dev libclang-dev \
             perl jq device-tree-compiler dwarves subversion texinfo xmlto asciidoc \
-            busybox p7zip-full uglifyjs qemu-utils libxml2-utils
+            squashfs-tools busybox p7zip-full uglifyjs qemu-utils libxml2-utils
 
           df -h .
 
@@ -121,6 +122,7 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$OMR_COMMIT"
 
+          # Проверка зафиксированных исходников выполняется до компиляции.
           # Добавляем обе разметки Cudy в ветку Cortex-A53.
 
           sed -i '/^elif .*"gl-mt6000"/s/^elif /elif [ "$OMR_TARGET" = "cudy_wbr3000uax-v1" ] || [ "$OMR_TARGET" = "cudy_wbr3000uax-v1-ubootmod" ] || /' build.sh
@@ -132,7 +134,6 @@ jobs:
           CONFIG_TARGET_mediatek_filogic=y
           CONFIG_TARGET_mediatek_filogic_DEVICE_${OMR_TARGET}=y
           CONFIG_KERNEL_ARM64_MODULE_PLTS=y
-          CONFIG_KERNEL_TCP_CONG_BBR2=y
           EOF
 
           # Загружаем исходники OpenWrt и feeds для OMR v0.65.
@@ -142,6 +143,11 @@ jobs:
           test "$(git -C feeds/openmptcprouter rev-parse HEAD)" = "$OMR_FEED_SRC"
 
           test -s "feeds/openmptcprouter/openmptcprouter-$OMR_PACKAGES/Makefile"
+          test "$(git -C "$SRC" rev-parse HEAD)" = 3c3a4150694ca9ea4b8a44c12273bd4780bbf7d0
+          if [[ "$OMR_PACKAGES" == mini ]]; then
+            # Исключаем неиспользуемый метапакет full до индексации feeds.
+            mv feeds/openmptcprouter/openmptcprouter-full "$GITHUB_WORKSPACE/unused-omr-full"
+          fi
 
           {
             for path in . "$SRC" feeds/openmptcprouter feeds/"$OMR_KERNEL"/{packages,luci,routing}; do
@@ -165,6 +171,7 @@ jobs:
           sed -i -e 's/^CONFIG_ALL_KMODS=y$/# CONFIG_ALL_KMODS is not set/' \
                  -e '/^CONFIG_PACKAGE_.*=m$/d' config
 
+          sed -i '/^CONFIG_DEFAULT_kmod-r8169=m$/d' config
           ONLY_PREPARE=yes sh ./build.sh
 
           cd "$SRC"
@@ -175,7 +182,49 @@ jobs:
           grep -F 'aarch64_cortex-a53/' \
             package/system/apk/files/customfeeds.list
 
-          # Сохраняем репозитории пакетов OMR.
+          # Только для WBR3000UAX v1. Не использовать общий выбор eth1 на Filogic.
+          # На чистом старте LAN1 — управление, разъём WAN — вход wan1.
+          # USB-модем добавляется вручную после определения его режима.
+          case "$OMR_TARGET" in
+            cudy_wbr3000uax-v1|cudy_wbr3000uax-v1-ubootmod) ;;
+            *) exit 1 ;;
+          esac
+          python3 - <<'PY'
+          import os, pathlib
+          source = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "omr/feeds/openmptcprouter/openmptcprouter/files/etc/uci-defaults/1920-omr-network"
+          dst = pathlib.Path("files/etc/uci-defaults/1920-omr-network")
+          if dst.exists():
+              raise SystemExit("Unexpected network override in files/")
+          import hashlib
+          if hashlib.sha256(source.read_bytes()).hexdigest() != "3111a92d11591fa3110ff389d33e0364e5e5013792c88ed53c0f74859a379a3d":
+              raise SystemExit("Unexpected 1920-omr-network source")
+          s = source.read_text()
+          def replace_block(text, start, end, replacement):
+              if text.count(start) != 1 or text.count(end) != 1:
+                  raise SystemExit("Unexpected OMR defaults. Check the pinned feed.")
+              i = text.index(start)
+              j = text.index(end, i)
+              return text[:i] + replacement + text[j:]
+          s = replace_block(s, '\nlanif="eth0"\nif ', '\nuci -q batch <<-EOF\ndelete network.lan.type',
+                            '\n# Cudy WBR3000UAX v1: management on LAN1\nlanif="lan1"')
+          s = replace_block(s, '\n#\tif [ "$(grep ipq806x /etc/os-release)', '\n\t#uci -q batch <<-EOF\n\t#add network route6',
+                            '\n\t_setup_wan_interface wan1 wan master'
+                            '\n\tuci -q set network.wan1.ipaddr=192.168.50.2'
+                            '\n\tuci -q set network.wan1.netmask=255.255.255.0'
+                            '\n\tuci -q set network.wan1.gateway=192.168.50.1'
+                            '\n\tuci -q commit network')
+          if 'set network.lan.device=${lanif}' not in s or 'set network.lan.ipaddr=192.168.100.1' not in s:
+              raise SystemExit("Unexpected LAN settings")
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          dst.write_text(s)
+          dst.chmod(0o755)
+          PY
+          sh -n files/etc/uci-defaults/1920-omr-network
+          grep -Fx 'lanif="lan1"' files/etc/uci-defaults/1920-omr-network
+          grep -Ex '[[:space:]]+_setup_wan_interface wan1 wan master' files/etc/uci-defaults/1920-omr-network
+          cp files/etc/uci-defaults/1920-omr-network "$logs/cudy-network.sh"
+
+          # Запрещаем обращение к локальному пути сборки как к серверу пакетов.
 
           mkdir -p files/etc/apk/repositories.d
 
@@ -207,6 +256,11 @@ jobs:
           kmod-mt7981-firmware
           mt7981-wo-firmware
           kmod-usb3
+          kmod-usb-acm
+          modemmanager
+          luci-proto-modemmanager
+          dropbear
+          uhttpd
           kmod-usb-wdm
           kmod-usb-net-cdc-mbim
           kmod-usb-net-qmi-wwan
@@ -252,7 +306,11 @@ jobs:
 
           cp "$logs/requested.config" .config
 
-          make defconfig
+          make defconfig 2>&1 | tee "$logs/defconfig.log"
+          if grep -Fq 'recursive dependency detected' "$logs/defconfig.log"; then
+            echo "::error::Kconfig recursive dependency. See defconfig.log"
+            exit 1
+          fi
 
           cp .config "$logs/openwrt.config"
 
@@ -381,7 +439,10 @@ jobs:
 
           grep -Fx CONFIG_MPTCP=y "${configs[0]}"
 
-          grep -Fx '# CONFIG_INET_DIAG_DESTROY is not set' "${configs[0]}"
+          if grep -Eq '^CONFIG_INET_DIAG_DESTROY=(y|m)$' "${configs[0]}"; then
+            echo "::error::Unexpected INET_DIAG_DESTROY setting"
+            exit 1
+          fi
 
           cd bin/targets/mediatek/filogic
 
@@ -433,6 +494,7 @@ jobs:
               "Unexpected OMR release"
           )
 
+          check(data["git_commit"] == "3c3a4150694ca9ea4b8a44c12273bd4780bbf7d0", "Wrong OpenWrt commit")
           profile = data["profiles"][device]
 
           choices = [
@@ -502,7 +564,9 @@ jobs:
 
           check(
               m["version"]["target"] == data["target"]
-              and m["version"]["board"] == device,
+              and m["version"]["board"] == device
+              and m["version"]["dist"] == "openmptcprouter"
+              and m["version"]["version"] == data["version_number"],
               "Embedded target does not match the requested profile"
           )
 
@@ -528,11 +592,74 @@ jobs:
                           "Invalid SquashFS"
                       )
           else:
-              with img.open("rb") as f:
-                  check(
-                      f.read(4) == bytes.fromhex("d00dfeed"),
-                      "Invalid FIT header"
-                  )
+              # Verify the actual FIT configuration and the selected DTB before publishing.
+              import struct, zlib
+              def decode_fdt(blob):
+                  magic, total, pos, strings = struct.unpack_from(">4I", blob)
+                  check(magic == 0xd00dfeed and 40 <= total <= len(blob), "Bad FDT header")
+                  check(40 <= pos < strings < total, "Bad FDT offsets")
+                  stack, result = [], {}
+                  while pos < strings:
+                      token, = struct.unpack_from(">I", blob, pos)
+                      pos += 4
+                      if token == 9:
+                          check(not stack, "Unclosed FDT node")
+                          return result
+                      if token == 1:
+                          end = blob.index(0, pos, strings)
+                          stack.append(blob[pos:end].decode())
+                          pos = (end + 4) & ~3
+                      elif token == 2:
+                          stack.pop()
+                      elif token == 3:
+                          size, name = struct.unpack_from(">II", blob, pos)
+                          pos += 8
+                          check(pos + size <= strings, "Bad FDT property")
+                          name += strings
+                          key = "/".join(stack + [blob[name:blob.index(0, name, total)].decode()])
+                          check(key not in result, "Duplicate FDT property")
+                          result[key] = blob[pos:pos+size]
+                          pos = (pos + size + 3) & ~3
+                      elif token != 4:
+                          raise ValueError("Bad FDT token")
+                  raise ValueError("Missing FDT terminator")
+
+              def string(v):
+                  return v.split(b"\0",1)[0].decode()
+
+              raw = img.read_bytes()
+              fit = decode_fdt(raw)
+              cfg = "/configurations/" + string(fit["/configurations/default"]) + "/"
+              extents = []
+              def component(key, kind):
+                  prefix = "/images/" + string(fit[cfg + key]) + "/"
+                  check(string(fit[prefix+"type"]) == kind, "Wrong FIT type: " + key)
+                  off, = struct.unpack(">I", fit[prefix+"data-position"])
+                  n, = struct.unpack(">I", fit[prefix+"data-size"])
+                  check(off >= int.from_bytes(raw[4:8],"big") and off % 4096 == 0 and n > 0 and off+n <= len(raw), "FIT bounds: "+key)
+                  check(all(off+n<=a or b<=off for a,b in extents), "Overlapping FIT data")
+                  extents.append((off,off+n))
+                  payload = raw[off:off+n]
+                  algorithms = set()
+                  for tag in fit:
+                      if tag.startswith(prefix+"hash") and tag.endswith("/algo"):
+                          algo = string(fit[tag])
+                          actual = struct.pack(">I", zlib.crc32(payload)) if algo == "crc32" else hashlib.new(algo,payload).digest()
+                          check(actual == fit[tag[:-4]+"value"], "FIT checksum: "+key)
+                          algorithms.add(algo)
+                  check("crc32" in algorithms and algorithms & {"sha1","sha256"}, "Missing FIT checksums")
+                  return off,payload
+
+              component("kernel", "kernel")
+              dt = decode_fdt(component("fdt", "flat_dt")[1])
+              check(string(dt["/compatible"]) == board, "Unexpected DTB model or layout")
+              for port, label in enumerate(("wan","lan1","lan2","lan3","lan4")):
+                  labels = [string(v) for k,v in dt.items() if k.endswith(f"/ports/port@{port}/label")]
+                  check(labels == [label], "Unexpected port layout: "+label)
+              off, fs = component("loadables", "filesystem")
+              check(fs[:4] == b"hsqs" and struct.unpack_from("<HH", fs, 28) == (4,0), "Not SquashFS 4")
+              check(96 <= struct.unpack_from("<Q", fs, 40)[0] <= len(fs), "Truncated rootfs")
+              Path("rootfs-offset.txt").write_text(str(off)+"\n")
 
           # Проверка теоретической ёмкости раздела UBI.
 
@@ -592,6 +719,23 @@ jobs:
 
           image=$(<verified-image.txt)
 
+          # Сверяем сетевой скрипт из готового образа с проверенным файлом.
+          if [[ "$VARIANT" == ubootmod ]]; then
+            offset=$(<rootfs-offset.txt)
+            unsquashfs -cat -offset "$offset" "$image" etc/uci-defaults/1920-omr-network > "$logs/image-network.sh"
+          else
+            tar -xOf "$image" "sysupgrade-$OMR_TARGET/root" > "$logs/cudy-root.squashfs"
+            unsquashfs -cat "$logs/cudy-root.squashfs" etc/uci-defaults/1920-omr-network > "$logs/image-network.sh"
+            rm -f "$logs/cudy-root.squashfs"
+          fi
+          if ! cmp "$logs/cudy-network.sh" "$logs/image-network.sh"; then
+            echo "::error::Wrong LAN/WAN init script in SquashFS. Image will not be uploaded."
+            exit 1
+          fi
+          echo "Layout: $VARIANT / $OMR_PACKAGES. Clean install: LAN1 192.168.100.1/24. WAN 192.168.50.2/24, gateway 192.168.50.1." > "$out/PORTS.txt"
+          echo "LAN2-LAN4 not assigned. Configure the USB modem and the OMR VPS separately. Verify board, backup and recovery before flashing." >> "$out/PORTS.txt"
+          echo "Cudy: LAN1 192.168.100.1, WAN = wan1, USB configured manually" >> "$GITHUB_STEP_SUMMARY"
+
           cp -- "$image" \
             ./*.manifest \
             profiles.json \
@@ -615,7 +759,7 @@ jobs:
       - name: Upload verified sysupgrade only
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: omr-v0.65-cudy-wbr3000uax-v1-${{ inputs.variant }}-${{ inputs.packages }}
+          name: omr-v0.65-cudy-wbr3000uax-v1-lan1-v2-${{ inputs.variant }}-${{ inputs.packages }}
           path: out/
           if-no-files-found: error
           compression-level: 0
