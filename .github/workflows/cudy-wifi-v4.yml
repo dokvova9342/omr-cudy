@@ -1,0 +1,338 @@
+name: Cudy WBR3000UAX v1 - OMR WiFi v4
+run-name: OMR v0.65 WiFi v4 - ubootmod mini
+"on":
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cudy-wifi-v4.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Verify LAN1 v2, add two protected setup APs, rebuild and compare SquashFS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y --no-install-recommends squashfs-tools device-tree-compiler
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17971537388/zip" > base.zip
+          unset GH_TOKEN
+          echo '40c137de7319717c93541b4aead5b2b8557a5672e6c93e7342f185bc3a3e9569  base.zip' | sha256sum -c -
+          unzip -q base.zip -d base
+          img=(base/*.itb)
+          echo "f03559561b909cbcad51b0c92ae98ee245eb3300e2efc85d76d15570480a8608  $img" | sha256sum -c -
+          for p in wpad-basic kmod-mt7915e kmod-mt7981-firmware kmod-usb-net-cdc-mbim kmod-usb-acm umbim uhttpd dropbear luci-app-openmptcprouter; do
+            grep -F "$p - " base/*.manifest
+          done
+          test "$(fdtget -t u "$img" /images/rootfs-1 data-position)" = 8183808
+          sudo unsquashfs -no-progress -offset 8183808 -d root "$img"
+          init=etc/uci-defaults/zzzzzz-cudy-wifi
+          sudo test ! -e "root/$init"
+          sudo grep -F 'lanif="lan1"' root/etc/uci-defaults/1920-omr-network
+          sudo grep -F 'wan1.gateway=192.168.50.1' root/etc/uci-defaults/1920-omr-network
+          cat > setup <<'CUDY'
+          #!/bin/sh
+          # Do not block S10 boot while waiting for wpad or netifd.
+          [ "$(cat /tmp/sysinfo/board_name)" = cudy,wbr3000uax-v1-ubootmod ] || exit 1
+          [ "$(uci -q get network.lan.ipaddr)" = 192.168.100.1 ] || exit 1
+          [ "$(uci -q get network.lan.device)" = lan1 ] || exit 0
+          [ "$(uci -q get network.wan1.device)" = wan ] || exit 1
+          uci -q batch <<'END'
+          set network.cudy_lan=device
+          set network.cudy_lan.name='br-lan'
+          set network.cudy_lan.type='bridge'
+          set network.cudy_lan.bridge_empty='1'
+          add_list network.cudy_lan.ports='lan1'
+          set dhcp.lan=dhcp
+          set dhcp.lan.interface='lan'
+          set dhcp.lan.ignore='0'
+          set dhcp.lan.dhcpv4='server'
+          END
+          [ "$(uci -q get network.cudy_lan.ports)" = lan1 ] || exit 1
+          [ "$(uci -q get network.cudy_lan.type)" = bridge ] || exit 1
+          uci -q delete network.lan.ifname
+          uci -q set network.lan.device=br-lan || exit 1
+          uci -q commit dhcp || exit 1
+          touch /etc/cudy-setup.pending || exit 1
+          uci -q commit network || exit 1
+          exit 0
+          CUDY
+          cat > worker <<'WORKER'
+          #!/bin/sh
+          # First boot only. A good band is never deliberately cycled.
+          umask 077
+          pending=/etc/cudy-setup.pending
+          [ -f "$pending" ] || exit 0
+          [ "$(cat /tmp/sysinfo/board_name)" = cudy,wbr3000uax-v1-ubootmod ] || exit 1
+          [ "$(uci -q get network.lan.ipaddr)" = 192.168.100.1 ] || exit 1
+          [ "$(uci -q get network.lan.device)" = br-lan ] || exit 1
+          key='WIFI_KEY_PLACEHOLDER'
+          [ "${#key}" -eq 22 ] || exit 1
+          primary=Cudy-OMR-Setup
+          backup=Cudy-OMR-Backup-5G
+
+          now() {
+              read -r n rest < /proc/uptime
+              echo "${n%%.*}"
+          }
+          get() { uci -q get "wireless.$1"; }
+          put() { uci -q set "wireless.$1=$2" || exit 1; }
+          owned() {
+              [ "$(get "$1.device")" = "$2" ] &&
+              [ "$(get "$1.ssid")" = "$3" ] &&
+              [ "$(get "$1.encryption")" = psk2 ] &&
+              [ "$(get "$1.key")" = "$key" ] &&
+              [ "$(get "$1.disabled")" = 0 ] &&
+              [ "$(get "$1.network")" = lan ] &&
+              [ "$(get "$1.mode")" = ap ] &&
+              [ "$(get "$2.disabled")" = 0 ]
+          }
+          provision() {
+              local dev="$1" ap="$2" ssid="$3" channel="$4" ht="$5" other
+              if [ -n "$(get "$ap")" ]; then
+                  owned "$ap" "$dev" "$ssid" || return 1
+                  return 0
+              fi
+              # Refuse to override an existing active interface.
+              for other in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+                  [ "$(get "$other.device")" = "$dev" ] || continue
+                  [ "$(get "$other.disabled")" = 1 ] && continue
+                  [ "$other" = "default_$dev" ] && [ -f /var/run/uboot-env/owrt_ssid ] &&
+                      [ "$(get "$other.ssid")" = "$(cat /var/run/uboot-env/owrt_ssid)" ] || return 1
+                  put "$other.disabled" 1
+              done
+              put "$dev.country" RU
+              put "$dev.channel" "$channel"
+              put "$dev.htmode" "$ht"
+              put "$ap" wifi-iface
+              put "$ap.disabled" 1
+              put "$ap.device" "$dev"
+              put "$ap.mode" ap
+              put "$ap.network" lan
+              put "$ap.ssid" "$ssid"
+              put "$ap.encryption" psk2
+              put "$ap.key" "$key"
+              put "$ap.wps_pushbutton" 0
+              [ "$(get "$ap.encryption")" = psk2 ] && [ "$(get "$ap.key")" = "$key" ] || exit 1
+              put "$ap.disabled" 0
+              put "$dev.disabled" 0
+              owned "$ap" "$dev" "$ssid" || exit 1
+              changed=1
+          }
+          probe() {
+              local obj info freq ssid lan
+              ok2=0
+              ok5=0
+              lan=$(ubus -t 2 call network.interface.lan status 2>/dev/null) || return 0
+              [ "$(jsonfilter -s "$lan" -e '@.up')" = true ] || return 0
+              [ "$(jsonfilter -s "$lan" -e '@.l3_device')" = br-lan ] || return 0
+              [ -d /sys/class/net/br-lan/brif/lan1 ] || return 0
+              for obj in $(ubus -t 2 list 'hostapd.*' 2>/dev/null); do
+                  [ -d "/sys/class/net/br-lan/brif/${obj#hostapd.}" ] || continue
+                  info=$(ubus -t 2 call "$obj" get_status 2>/dev/null) || continue
+                  [ "$(jsonfilter -s "$info" -e '@.status')" = ENABLED ] || continue
+                  ssid=$(jsonfilter -s "$info" -e '@.ssid')
+                  freq=$(jsonfilter -s "$info" -e '@.freq')
+                  case "$ssid/$freq" in
+                      "$primary/2437") [ -n "$two" ] && ok2=1 ;;
+                      "$backup/5180") [ -n "$five" ] && ok5=1 ;;
+                  esac
+              done
+          }
+          retry() {
+              [ -n "$1" ] || return 0
+              ubus -t 3 call network.wireless up "{\"device\":\"$1\"}" >/dev/null 2>&1
+          }
+          start=$(now)
+          next=0
+          previous=
+          two=
+          five=
+          while [ -f "$pending" ]; do
+              elapsed=$(( $(now) - start ))
+              [ "$(uci -q get network.lan.device)" = br-lan ] || exit 1
+              if [ "$elapsed" -ge "$next" ]; then
+                  # Skip writes if there are uncommitted administrator edits.
+                  if [ -z "$(uci -q changes wireless)" ]; then
+                      if [ -z "$two" ] || [ -z "$five" ]; then
+                          /sbin/wifi config >/dev/null 2>&1
+                      fi
+                      changed=0
+                      two=
+                      five=
+                      for dev in $(uci -q show wireless | sed -n 's/^wireless\.\([a-zA-Z0-9_]*\)=wifi-device$/\1/p'); do
+                          case "$(get "$dev.band")" in
+                              2g) provision "$dev" omrsetup "$primary" 6 HT20 && two="$dev" ;;
+                              5g) provision "$dev" omrbackup "$backup" 36 HE20 && five="$dev" ;;
+                          esac
+                      done
+                      if [ "$changed" = 1 ]; then
+                          uci -q commit wireless || exit 1
+                          /sbin/wifi reload >/dev/null 2>&1
+                      else
+                          probe
+                          [ "$ok2" = 1 ] || retry "$two"
+                          [ "$ok5" = 1 ] || retry "$five"
+                      fi
+                  fi
+                  if [ "$elapsed" -lt 120 ]; then next=$((elapsed+10)); else next=$((elapsed+30)); fi
+              fi
+              probe
+              if [ "$previous" != "$ok2/$ok5" ]; then
+                  logger -t cudy-setup "AP enabled and bridged: 2.4GHz=$ok2 5GHz=$ok5 elapsed=$elapsed"
+                  previous="$ok2/$ok5"
+              fi
+              if [ "$ok2/$ok5" = 1/1 ]; then
+                  rm -f "$pending"
+                  exit 0
+              fi
+              if [ "$elapsed" -ge 600 ]; then
+                  logger -t cudy-setup "Setup timeout. Check LAN1 and logread."
+                  [ "$ok2$ok5" = 00 ] || rm -f "$pending"
+                  exit 1
+              fi
+              if [ "$elapsed" -lt 120 ]; then sleep 3; else sleep 10; fi
+          done
+          WORKER
+          cat > service <<'SERVICE'
+          #!/bin/sh /etc/rc.common
+          START=22
+          USE_PROCD=1
+
+          start_service() {
+              [ -f /etc/cudy-setup.pending ] || return 0
+              procd_open_instance
+              procd_set_param command /bin/sh /usr/libexec/cudy-setup
+              procd_close_instance
+          }
+          SERVICE
+          for file in worker service setup; do sh -n "$file"; done
+          for file in etc/rc.d/S22cudy-setup etc/init.d/cudy-setup usr/libexec/cudy-setup etc/cudy-setup.pending; do
+              sudo test ! -e "root/$file"
+              sudo test ! -L "root/$file"
+          done
+          for file in sbin/wifi bin/ubus usr/bin/jsonfilter usr/sbin/wpad sbin/uci; do
+              sudo test -x "root/$file"
+          done
+          python3 - <<'TEST'
+          from pathlib import Path
+          s = Path('setup').read_text()
+          w = Path('worker').read_text()
+          assert 'sleep ' not in s
+          assert 'START=22' in Path('service').read_text()
+          assert "ports='lan1'" in s and 'lan.device=br-lan' in s
+          assert all(t in w for t in ('get_status','ENABLED','/brif/lan1','2437','5180','psk2','-lt 120','-ge 600','wireless up','wifi reload'))
+          assert w.index('put "$ap.encryption" psk2') < w.index('put "$ap.disabled" 0')
+          assert 'set network.wan' not in s+w
+          print('LAN1, dual AP policy and startup order checked')
+          TEST
+          python3 - <<'WIFI'
+          from pathlib import Path
+          import secrets
+          p=Path('worker')
+          key=''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789') for _ in range(22))
+          assert p.read_text().count('WIFI_KEY_PLACEHOLDER')==1
+          p.write_text(p.read_text().replace('WIFI_KEY_PLACEHOLDER',key))
+          WIFI
+          sh -n worker
+          sudo install -m 0700 worker root/usr/libexec/cudy-setup
+          sudo install -m 0755 service root/etc/init.d/cudy-setup
+          sudo ln -s ../init.d/cudy-setup root/etc/rc.d/S22cudy-setup
+          sudo install -m 0700 setup "root/$init"
+          sudo mksquashfs root new.sqfs -noappend -no-progress -no-xattrs -comp xz -b 256K -processors 3
+          python3 - <<'PACK'
+          from pathlib import Path
+          import hashlib, json, zlib, struct
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def crc(b): return struct.pack('>I', zlib.crc32(b))
+          def size(b): return struct.pack('>I', len(b))
+          def fields(fs): return (size(fs), crc(fs), hashlib.sha1(fs).digest())
+          raw, = Path('base').glob('*.itb')
+          r=raw.read_bytes()
+          assert sha(r)=='f03559561b909cbcad51b0c92ae98ee245eb3300e2efc85d76d15570480a8608'
+          fs=r[8183808:-307]
+          new=Path('new.sqfs').read_bytes()
+          new+=bytes(-len(new)%4096)
+          assert new.startswith(b'hsqs') and 25000000<len(new)<45000000
+          header=r[:4096]
+          for src,dst in zip(fields(fs), fields(new)):
+              assert header.count(src)==1
+              header=header.replace(src,dst)
+          meta=r[-307:]
+          assert meta[-16:-12]==b'FWx0' and meta[-8:]==bytes.fromhex('0100000000000133')
+          assert json.loads(meta[8:-16])['supported_devices']==['cudy,wbr3000uax-v1-ubootmod']
+          def trailer(blob): return b'FWx0'+struct.pack('>I',zlib.crc32(blob)^0xffffffff)+meta[-8:]
+          assert trailer(r[:-16])==r[-16:]
+          result=header+r[4096:8183808]+new+meta[:-16]
+          out=Path('Cudy-WBR3000UAX-v1-ubootmod-OMR-v0.65-WiFi-v4-sysupgrade.itb')
+          out.write_bytes(result+trailer(result))
+          print(sha(out.read_bytes()),out.name)
+          PACK
+          out=(Cudy-*.itb)
+          test "$(fdtget -t s "$out" /configurations/config-1 loadables)" = rootfs-1
+          test "$(fdtget -t u "$out" /images/rootfs-1 data-size)" = "$(stat -c %s new.sqfs)"
+          sudo unsquashfs -no-progress -offset 8183808 -d verify "$out"
+          sudo cmp worker verify/usr/libexec/cudy-setup
+          sudo cmp service verify/etc/rc.d/S22cudy-setup
+          sudo cmp setup "verify/$init"
+          sudo python3 - <<'CHECK'
+          from pathlib import Path
+          import os,stat,hashlib
+          def tree(root):
+              result={}
+              for p in Path(root).rglob('*'):
+                  s=p.lstat()
+                  data=None
+                  if stat.S_ISREG(s.st_mode): data=hashlib.sha256(p.read_bytes()).digest()
+                  elif stat.S_ISLNK(s.st_mode): data=os.readlink(p)
+                  result[str(p.relative_to(root))]=(s.st_mode,s.st_uid,s.st_gid,s.st_rdev,data)
+              return result
+          a,b=tree('root'),tree('verify')
+          assert len(a)>4000 and a==b
+          print(len(a),'entries verified')
+          CHECK
+          cat > recipient.crt <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEETCCAnmgAwIBAgIUfm02AZF/5CMmuERV56nrufHLeVAwDQYJKoZIhvcNAQEL
+          BQAwGDEWMBQGA1UEAwwNQ3VkeSB2NCBzZXR1cDAeFw0yNzAxMDExNzI3MDJaFw0y
+          OTA5MjcxNzI3MDJaMBgxFjAUBgNVBAMMDUN1ZHkgdjQgc2V0dXAwggGiMA0GCSqG
+          SIb3DQEBAQUAA4IBjwAwggGKAoIBgQCoyoUV+V7zugH0hE0knrs84xGUVzNsI06C
+          kzKfNr7rlPuTPr9rzWuWsd/NrplW6GNcb3Ny5TJn3CbSydVn9TpkqdHYlC5fUhSQ
+          pAoYHEvCJ5QZb/8l+63QJmUqgH8FZA1X8jV4tbB1dvAX3fnB+lDfReUQmOA1jpFu
+          yDFiW+vccDuZn7FflYmkASwaDpGajWjWC9uhPrHMO60zaRLzUiVxl/4b1ompHT+h
+          l4VxFgGUGAno7iy+NdrPavKKzxvGBYWxt7CPgBOeuJhUZqJPU9Vc6OX2Y39PXvX3
+          A6n2BcZYigsGeHpwOxlaLiJ7Qkq32svE3pmx3tOfs28LlmtUB5/bMPAln9WH6UPh
+          GmQQ6QDoBTpfYyTLMVrZXlLomXiwmxRxhs8ivbUSsJ9KJXjqz2HqQzXr2gshVt8m
+          O3fw1ZVKJb5PgN5U8VZF9G1eILFvGwz+h4V3W9Vv2dlj/Qkcaj7VDjdpH7IL6/e4
+          cEiUxWOb7xIzu/F3GzgNm8sM93U13kUCAwEAAaNTMFEwHQYDVR0OBBYEFFVRLtk6
+          +cNEDcTb4y6LCgbgRV5SMB8GA1UdIwQYMBaAFFVRLtk6+cNEDcTb4y6LCgbgRV5S
+          MA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBADRD2r/1yGGg+VoR
+          2lyCfLJWm7HAkF8U8BHtvcCx79XUrq4Jmn8itzbaSThTF8lIbUlkoPQjNfFJWd7h
+          ypFtvIv0kSK0WruzfTielG2bVfwBs/B9ulewi0MBd/WmC4gz2WWVr3I7E2Ws5iw4
+          V9AdmssRZMlyhiGGI9TI5JI69I5GwATBKDkgtjLqMuRKeG+5xJlKrDeftZGmkYaH
+          /fNKJolF/tZ2GsUJn50MLbN4+8Q7kT2meL5XsDeh/qmR1Pi50wZbhHGNa86E4Zfd
+          r50OSQ8imBN6KmUYEAldOy9Ti0cK6xZnRYHc0mvovhzs7LAtsvr220H1n8CrGp7J
+          Y3hzd2n7N2pq+AWV4oWQIgRvNzrRqDrZ4UlifIsTLp3Lw88QDetVjqq20+A3ecMO
+          WdoTsf5GqqL5KemIySFY0Pr2rDC4Rhzb0T4ggwtqjLhBI3a/l2rM9mrIdArT06Ez
+          g88iU6g2CXce+lJC0IkQuTa3miv9SZE2xXKb+VxtKTP3/4UJxw==
+          -----END CERTIFICATE-----
+          CERT
+          openssl cms -encrypt -binary -aes-256-cbc -in "$out" -outform DER -out firmware.cms recipient.crt
+          sha256sum "$out" | tee sha256sums >> "$GITHUB_STEP_SUMMARY"
+          sha256sum -c sha256sums
+      - name: Upload encrypted personal firmware only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cudy-wifi-v4-encrypted
+          path: |
+            firmware.cms
+            sha256sums
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
