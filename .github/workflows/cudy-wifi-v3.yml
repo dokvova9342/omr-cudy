@@ -166,7 +166,7 @@ jobs:
               header=header.replace(src,dst)
           meta=r[-307:]
           assert meta[-16:-12]==b'FWx0' and meta[-8:]==bytes.fromhex('0100000000000133')
-          assert json.loads(meta[:-16])['supported_devices']==['cudy,wbr3000uax-v1-ubootmod']
+          assert json.loads(meta[8:-16])['supported_devices']==['cudy,wbr3000uax-v1-ubootmod']
           def trailer(blob): return b'FWx0'+struct.pack('>I',zlib.crc32(blob)^0xffffffff)+meta[-8:]
           assert trailer(r[:-16])==r[-16:]
           result=header+r[4096:8183808]+new+meta[:-16]
